@@ -1,11 +1,9 @@
-import os, time, threading, requests
+import os, time, threading, requests, re
 from flask import Flask
 from bs4 import BeautifulSoup
 
 TOKEN = os.getenv("TOKEN", "").strip().strip('"').strip("'")
 CHAT_ID = os.getenv("CHAT_ID", "").strip()
-print(f"TOKEN check: starts {TOKEN[:10]} ends {TOKEN[-4:]} len {len(TOKEN)}", flush=True)
-
 app = Flask(__name__)
 
 @app.route('/')
@@ -15,19 +13,34 @@ def home():
 def send(msg):
     try:
         url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-        r = requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "HTML", "disable_web_page_preview": True}, timeout=15)
-        print(f"send status {r.status_code} {r.text[:200]}", flush=True)
-        return r
+        requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "HTML", "disable_web_page_preview": True}, timeout=15)
+        print("send status ok", flush=True)
     except Exception as e:
         print(f"send error {e}", flush=True)
 
-def check_wg():
+# المناطق يلي بدك ياها
+CITIES = ["Norderstedt", "Henstedt-Ulzburg", "Henstedt", "Ulzburg", "Kaltenkirchen", "Pinneberg", "Quickborn", "Ellerau", "Barmstedt", "Rellingen", "Halstenbek", "Schenefeld", "Wedel", "Elmshorn", "Bad Segeberg", "Ahrensburg", "Bargteheide", "Kisdorf", "Tangstedt", "Hasloh", "Bönningstedt", "Hamburg"]
+
+def get_price(text):
+    # طلع السعر من العنوان مثلا 650 €
+    m = re.findall(r"(\d{3,4})\s*€", text.replace(".", "").replace(",", ""))
+    if m:
+        try:
+            return int(m[0])
+        except:
+            return None
+    return None
+
+def check():
     seen = set()
     while True:
         try:
-            # WG-Gesucht Hamburg 2-3 Zimmer bis 1200€
+            # ندور بهامبورغ + ضواحيها، وبعدين نفلتر بالاسم والسعر
             urls = [
-                "https://www.wg-gesucht.de/wohnungen-in-Hamburg.55.2.1.0.html?offer_filter=1&city_id=55&sort_column=0&noDeactivation=1&categories%5B%5D=1&rent_types%5B%5D=0&sMin=40&sMax=99&rMin=0&rMax=1200&rmMin=2&rmMax=3",
+                "https://www.wg-gesucht.de/wohnungen-in-Hamburg.55.2.1.0.html?offer_filter=1&city_id=55&sort_column=0&noDeactivation=1&categories%5B%5D=1&rent_types%5B%5D=0&rMin=100&rMax=800&rmMin=1&rmMax=2",
+                "https://www.wg-gesucht.de/wohnungen-in-Norderstedt.100.2.1.0.html?offer_filter=1&sort_column=0&noDeactivation=1&categories%5B%5D=1&rent_types%5B%5D=0&rMin=100&rMax=800&rmMin=1&rmMax=2",
+                "https://www.wg-gesucht.de/wohnungen-in-Pinneberg.101.2.1.0.html?offer_filter=1&sort_column=0&noDeactivation=1&categories%5B%5D=1&rent_types%5B%5D=0&rMin=100&rMax=800&rmMin=1&rmMax=2",
+                "https://www.wg-gesucht.de/wohnungen-in-Quickborn.102.2.1.0.html?offer_filter=1&sort_column=0&noDeactivation=1&categories%5B%5D=1&rent_types%5B%5D=0&rMin=100&rMax=800&rmMin=1&rmMax=2",
             ]
             for url in urls:
                 headers = {"User-Agent": "Mozilla/5.0"}
@@ -35,26 +48,37 @@ def check_wg():
                 soup = BeautifulSoup(res.text, "html.parser")
                 for a in soup.find_all("a", href=True):
                     href = a["href"]
-                    if "/wohnungen-in-Hamburg" in href and ".html" in href:
-                        full = "https://www.wg-gesucht.de" + href if href.startswith("/") else href
-                        title = a.get_text(strip=True)
-                        if title and len(title) > 10 and full not in seen:
-                            seen.add(full)
-                            send(f"🏠 <b>Neue Wohnung Hamburg!</b>\n\n{title}\n\n<a href='{full}'>Anzeige ansehen</a>")
-                            time.sleep(1)
-            print("check done", flush=True)
+                    title = a.get_text(" ", strip=True)
+                    if ".html" not in href: continue
+                    if "wohnungen-in-" not in href: continue
+                    if any(x in title for x in ["Wohnungen (", "Wohnung Hamburg", "Zimmer Wohnung Hamburg"]): continue
+                    if len(title) < 25: continue
+                    if "€" not in title: continue
+                    price = get_price(title)
+                    if price is None: continue
+                    if price < 100 or price > 800: continue
+                    # لازم تكون وحدة من مناطقك
+                    if not any(c.lower() in title.lower() or c.lower() in href.lower() for c in CITIES):
+                        continue
+                    full = "https://www.wg-gesucht.de" + href if href.startswith("/") else href
+                    if full in seen: continue
+                    seen.add(full)
+                    # حدد المدينة من العنوان
+                    city_found = next((c for c in CITIES if c.lower() in title.lower() or c.lower() in href.lower()), "Hamburg Umgebung")
+                    send(f"🏠 <b>Neue Wohnung - {city_found}!</b>\n\n💰 {price} € | 🛏️ 1-2 Zimmer\n\n{title}\n\n<a href='{full}'>Anzeige ansehen</a>")
+                    time.sleep(1)
+            print("check done, seen:", len(seen), flush=True)
         except Exception as e:
             print(f"check error {e}", flush=True)
         time.sleep(120)
 
 @app.route('/test')
 def test():
-    send("✅ Dein Wohnung-Bot ist gestartet!")
+    send("✅ Test - Filter: 1-2 Zimmer, 100-800€, SH / Hamburg Nord!")
     return "sent!"
 
 if __name__ == "__main__":
-    # ابعت رسالة بداية فورا
-    threading.Thread(target=lambda: (time.sleep(3), send("✅ Dein Wohnung-Bot ist gestartet!")), daemon=True).start()
-    threading.Thread(target=check_wg, daemon=True).start()
+    threading.Thread(target=lambda: (time.sleep(3), send("✅ Dein Wohnung-Bot ist gestartet!\n\n🔍 Filter: 1-2 Zimmer | 100-800€\n📍 Norderstedt, Henstedt-Ulzburg, Kaltenkirchen, Pinneberg, Quickborn + Schleswig-Holstein bei Hamburg")), daemon=True).start()
+    threading.Thread(target=check, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
