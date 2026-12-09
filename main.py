@@ -1,59 +1,59 @@
 import os, time, threading, requests
-from bs4 import BeautifulSoup
 from flask import Flask
+from bs4 import BeautifulSoup
 
-TOKEN = os.environ.get("TELEGRAM_TOKEN")
-CHAT_ID = os.environ.get("CHAT_ID")
+TOKEN = os.getenv("TOKEN")
+CHAT_ID = os.getenv("CHAT_ID")
+
 app = Flask(__name__)
-seen = set()
-
-SEARCHES = [
-    ("Norderstedt", "https://www.kleinanzeigen.de/s-wohnung-mieten/norderstedt/c203l1119+wohnung_mieten.qm_d:45,75+wohnung_mieten.zimmer_d:2,2+wohnung_mieten.preis_d:700,1200"),
-    ("Kaltenkirchen", "https://www.kleinanzeigen.de/s-wohnung-mieten/kaltenkirchen/c203l1119+wohnung_mieten.qm_d:45,75+wohnung_mieten.zimmer_d:2,2+wohnung_mieten.preis_d:700,1200"),
-    ("Henstedt-Ulzburg", "https://www.kleinanzeigen.de/s-wohnung-mieten/henstedt-ulzburg/c203l1119+wohnung_mieten.qm_d:45,75+wohnung_mieten.zimmer_d:2,2+wohnung_mieten.preis_d:700,1200"),
-]
-
-def send(msg):
-    if not TOKEN or not CHAT_ID:
-        print("Missing TOKEN or CHAT_ID")
-        return
-    try:
-        r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data={"chat_id": CHAT_ID, "text": msg, "parse_mode": "HTML"}, timeout=15)
-        print("send status", r.status_code, r.text[:200])
-    except Exception as e:
-        print("send err", e)
-
-def check():
-    headers = {"User-Agent": "Mozilla/5.0"}
-    for city, url in SEARCHES:
-        try:
-            r = requests.get(url, headers=headers, timeout=20)
-            soup = BeautifulSoup(r.text, "html.parser")
-            for a in soup.select('a[href*="/s-anzeige/"]'):
-                title = a.get_text(" ", strip=True)
-                link = a.get("href")
-                if not title or len(title) < 10:
-                    continue
-                full = "https://www.kleinanzeigen.de" + link
-                if full in seen:
-                    continue
-                seen.add(full)
-                send(f"🏠 <b>NEU in {city}</b>\n\n{title}\n\n<a href=\"{full}\">Anzeige öffnen</a>")
-        except Exception as e:
-            print("err", e)
-
-def loop():
-    time.sleep(10)
-    send("✅ Dein Wohnung-Bot ist gestartet!\nIch suche jetzt in Norderstedt, Kaltenkirchen & Henstedt-Ulzburg (2 Zimmer, 45-75m², 700-1200€)")
-    while True:
-        check()
-        time.sleep(600)
 
 @app.route("/")
 def home():
-    return "Bot läuft!"
+    return "Bot is running!"
 
-threading.Thread(target=loop, daemon=True).start()
+def send(msg):
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+            data={"chat_id": CHAT_ID, "text": msg},
+            timeout=15
+        )
+        print(f"send status {r.status_code}", flush=True)
+    except Exception as e:
+        print(f"send error {e}", flush=True)
+
+seen = set()
+
+def check_city(city_slug, city_name):
+    url = f"https://www.kleinanzeigen.de/s-immobilien/{city_slug}/c195"
+    try:
+        headers = {"User-Agent": "Mozilla/5.0"}
+        r = requests.get(url, headers=headers, timeout=20)
+        soup = BeautifulSoup(r.text, "html.parser")
+        for a in soup.select("a[href*='/s-anzeige/']")[:10]:
+            link = "https://www.kleinanzeigen.de" + a.get("href")
+            title = a.get_text(" ", strip=True)[:120]
+            if link in seen or len(title) < 10:
+                continue
+            seen.add(link)
+            send(f"🏠 NEU in {city_name}\n{title}\n{link}")
+    except Exception as e:
+        print(f"check error {city_name} {e}", flush=True)
+
+def bot_loop():
+    print("BOT LOOP STARTED", flush=True)
+    if not TOKEN or not CHAT_ID:
+        print("Missing TOKEN or CHAT_ID", flush=True)
+        return
+    send("✅ Dein Wohnung-Bot ist gestartet!\nIch suche jetzt in Norderstedt, Kaltenkirchen & Henstedt-Ulzburg")
+    while True:
+        check_city("norderstedt", "Norderstedt")
+        check_city("kaltenkirchen", "Kaltenkirchen")
+        check_city("henstedt-ulzburg", "Henstedt-Ulzburg")
+        time.sleep(300)
+
+threading.Thread(target=bot_loop, daemon=True).start()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
