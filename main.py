@@ -4,7 +4,7 @@ from bs4 import BeautifulSoup
 
 TOKEN = os.getenv("TOKEN", "").strip().strip('"').strip("'")
 CHAT_ID = os.getenv("CHAT_ID", "").strip()
-print(f"TOKEN check: starts {TOKEN[:10]} len {len(TOKEN)}", flush=True)
+print(f"TOKEN check: starts {TOKEN[:10]} ends {TOKEN[-4:]} len {len(TOKEN)}", flush=True)
 
 app = Flask(__name__)
 
