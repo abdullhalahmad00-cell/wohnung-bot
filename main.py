@@ -1,4 +1,4 @@
-import os, time, threading, requests, re, json, random
+import os, time, threading, requests, re, random
 from flask import Flask
 from bs4 import BeautifulSoup
 
@@ -18,6 +18,12 @@ def send(msg):
     except Exception as e:
         print(f"send error {e}", flush=True)
 
+# بس هاد الـ PLZ مسموح! كلها SH قريب من هامبورغ!
+ALLOWED_PLZ = ["228", "229", "254", "245", "253", "2284", "2285", "2542", "2545", "2455", "2456", "2533", "2288", "2546", "2547", "2549", "255", "238", "239"]
+# مدن ممنوعة نهائيا - حتى لو اجت بالغلط
+BLOCKED = ["düsseldorf", "duesseldorf", "köln", "cologne", "essen", "duisburg", "dortmund", "bochum", "wuppertal", "mönchengladbach", "krefeld", "oberhausen", "hagen", "berlin", "münchen", "munich", "frankfurt", "stuttgart", "hannover", "bremen", "leipzig", "dresden", "nürnberg"]
+ALLOWED_CITIES = ["norderstedt", "pinneberg", "quickborn", "henstedt", "kaltenkirchen", "elmshorn", "wedel", "halstenbek", "rellingen", "schenefeld", "barmstedt", "ellerau", "ahrensburg", "bargteheide", "bad segeberg", "tornesch", "uetersen", "glinde"]
+
 SEEN_FILE = "seen.txt"
 def load_seen():
     try:
@@ -28,8 +34,46 @@ def save_seen(l):
         with open(SEEN_FILE, "a") as f: f.write(l+"\n")
     except: pass
 
+def check_ad_page(full):
+    """افتح صفحة الشقة وجيب السعر والمدينة والـ PLZ الحقيقية"""
+    try:
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        r = requests.get(full, headers=headers, timeout=15)
+        html = r.text.lower()
+        # 1. اذا فيها مدينة ممنوعة، ارفض فورا
+        for b in BLOCKED:
+            if b in html[:5000] or b in full.lower():
+                return None, None, f"BLOCKED CITY {b}"
+        # 2. السعر
+        price = None
+        m = re.findall(r'"price"\s*:\s*"?(\d{2,4})', html)
+        for p in m:
+            v = int(p)
+            if 100 <= v <= 1200:
+                price = v
+                break
+        if not price:
+            m2 = re.findall(r'(\d{2,4})\s*€', html)
+            for p in m2:
+                v = int(p.replace(".", ""))
+                if 100 <= v <= 800:
+                    price = v
+                    break
+        # 3. الـ PLZ - دور على 5 ارقام
+        plz_list = re.findall(r'\b(22\d{3}|23\d{3}|24\d{3}|25\d{3})\b', html)
+        plz = plz_list[0] if plz_list else None
+        # 4. المدينة من الصفحة
+        city_found = None
+        for c in ALLOWED_CITIES:
+            if c in html[:8000]:
+                city_found = c
+                break
+        return price, (plz, city_found), None
+    except Exception as e:
+        return None, None, str(e)
+
 def check():
-    print("CHECK V9 - ALL LINK FORMS!", flush=True)
+    print("CHECK V11 - NUR SH! KEIN DÜSSELDORF!", flush=True)
     seen = load_seen()
     first_run = True
     while True:
@@ -45,54 +89,74 @@ def check():
                 ("Halstenbek", "https://www.kleinanzeigen.de/s-wohnung-mieten/halstenbek/c203l1126"),
             ]
             for city, url in urls:
-                headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Accept-Language": "de-DE,de;q=0.9"}
+                headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
                 res = requests.get(url, headers=headers, timeout=20)
                 html_text = res.text
                 soup = BeautifulSoup(html_text, "html.parser")
-                # الطريقة 1: كل <a> بالصفحة
+                # بس الروابط يلي بالنتائج الرئيسية - قبل قسم "Ähnliche Anzeigen"
+                # اقطع الصفحة عند "Ähnliche" مشان ما ناخد دوسلدورف
+                cut_idx = html_text.lower().find("ähnliche anzeigen")
+                if cut_idx > 0:
+                    html_text = html_text[:cut_idx]
+                    soup = BeautifulSoup(html_text, "html.parser")
                 links = []
                 for a in soup.find_all("a", href=True):
                     h = a["href"]
                     if "s-anzeige" in h:
                         links.append(h)
-                # الطريقة 2: Regex على كل النص - كل اشكال الرابط
                 if not links:
                     links = re.findall(r'(?:https://www\.kleinanzeigen\.de)?/s-anzeige/[^"\s\\\'<>]+', html_text)
                 links = list(dict.fromkeys(links))
                 print(f"{city} links={len(links)}", flush=True)
-                if links:
-                    print(f"{city} SAMPLE: {links[0][:150]}", flush=True)
                 for raw in links:
                     full = raw if raw.startswith("http") else "https://www.kleinanzeigen.de" + raw
                     full = full.split('"')[0].split("'")[0].split(" ")[0]
                     if full in seen: continue
                     m = re.search(r'/s-anzeige/([a-z0-9\-\_]+)/', full)
                     if not m: continue
-                    slug = m.group(1)
-                    title = slug.replace("-", " ").replace("_", " ").strip()
+                    title = m.group(1).replace("-", " ").replace("_", " ").strip()
                     if len(title) < 10 or title.replace(" ", "").isdigit(): continue
-                    # اذا السلاغ فيه ارقام بس، تخطاه
-                    if re.match(r'^\d+$', slug): continue
-                    idx = html_text.find(raw)
-                    snippet = html_text[max(0, idx-5000): idx+5000] if idx > 0 else ""
-                    price = None
-                    for pat in [r'"price"\s*:\s*"?(\d{2,4})', r'"amount"\s*:\s*(\d{2,4})', r'(\d{2,4})\s*€']:
-                        pm = re.findall(pat, snippet)
-                        for p in pm:
-                            try:
-                                v = int(str(p).replace(".", ""))
-                                if 100 <= v <= 800:
-                                    price = v
-                                    break
-                            except: pass
-                        if price: break
-                    if not price: continue
-                    seen.add(full)
-                    save_seen(full)
-                    if first_run: continue
-                    print(f"SENT {city} {price}€ {title[:60]}", flush=True)
-                    send(f"🏠 Neue Wohnung - {city}!\n\n💰 {price} €\n\n{title}\n\n👉 {full}")
-                    time.sleep(1)
+                    # فلتر سريع بالعنوان - اذا فيه دوسلدورف، تخطاه فورا
+                    low = title.lower()
+                    if any(b in low for b in BLOCKED):
+                        print(f"SKIP BLOCKED TITLE {title[:50]}", flush=True)
+                        seen.add(full); save_seen(full)
+                        continue
+                    if first_run:
+                        seen.add(full); save_seen(full)
+                        continue
+                    print(f"NEW CHECK {city} {title[:50]}", flush=True)
+                    price, loc, err = check_ad_page(full)
+                    if err:
+                        print(f"SKIP {err} {title[:40]}", flush=True)
+                        seen.add(full); save_seen(full)
+                        continue
+                    plz, city_found = loc if loc else (None, None)
+                    # لازم الـ PLZ يكون بـ SH قريب من هامبورغ (22xxx - 25xxx) ومو 40xxx تبع دوسلدورف
+                    if plz:
+                        if not (plz.startswith("22") or plz.startswith("23") or plz.startswith("24") or plz.startswith("25")):
+                            print(f"SKIP WRONG PLZ {plz} {title[:50]}", flush=True)
+                            seen.add(full); save_seen(full)
+                            continue
+                    else:
+                        # اذا ما لقينا PLZ، لازم المدينة تكون مسموحة
+                        if city_found is None:
+                            print(f"SKIP NO CITY {title[:50]}", flush=True)
+                            seen.add(full); save_seen(full)
+                            continue
+                    if not price:
+                        print(f"SKIP NO PRICE {title[:50]}", flush=True)
+                        seen.add(full); save_seen(full)
+                        continue
+                    if price < 100 or price > 800:
+                        print(f"SKIP PRICE {price}€ {title[:50]}", flush=True)
+                        seen.add(full); save_seen(full)
+                        continue
+                    seen.add(full); save_seen(full)
+                    real_city = city_found.capitalize() if city_found else city
+                    print(f"SENT {real_city} {price}€ PLZ {plz} {title[:60]}", flush=True)
+                    send(f"🏠 Neue Wohnung - {real_city}!\n\n💰 {price} €\n📍 PLZ {plz}\n\n{title}\n\n👉 {full}")
+                    time.sleep(2)
                 time.sleep(random.randint(2, 4))
             print(f"check done seen={len(seen)} first={first_run}", flush=True)
             first_run = False
@@ -102,11 +166,11 @@ def check():
 
 @app.route('/test')
 def test():
-    send("✅ Test V9 lebt!\n\n👉 https://www.kleinanzeigen.de/")
+    send("✅ Test V11 lebt!\n\n👉 https://www.kleinanzeigen.de/")
     return "sent!"
 
 if __name__ == "__main__":
-    threading.Thread(target=lambda: (time.sleep(3), send("✅ Bot V9 gestartet!\n\n🔍 Sucht ALLE Link-Formen\n📍 Nur SH bei Hamburg!\n💰 100-800€")), daemon=True).start()
+    threading.Thread(target=lambda: (time.sleep(3), send("✅ Bot V11 gestartet!\n\n🚫 KEIN Düsseldorf mehr!\n✅ Nur SH - PLZ 22xxx-25xxx bei Hamburg!\n💰 100-800€")), daemon=True).start()
     threading.Thread(target=check, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
