@@ -6,7 +6,8 @@ from bs4 import BeautifulSoup
 TOKEN = os.getenv("TOKEN", "").strip().strip("\"'")
 CHAT_ID = os.getenv("CHAT_ID", "").strip()
 INTERVAL = int(os.getenv("INTERVAL", "300"))  # Sekunden zwischen den Runden
-MIN_PRICE, MAX_PRICE = 100, 800
+MIN_PRICE = int(os.getenv("MIN_PRICE", "100"))
+MAX_PRICE = int(os.getenv("MAX_PRICE", "800"))
 PLZ_PREFIXES = ("22", "23", "24", "25")
 BLOCKED = re.compile(r"\b(düsseldorf|duesseldorf|köln|koeln|cologne)\b", re.I)
 BASE = "https://www.kleinanzeigen.de"
@@ -122,6 +123,20 @@ def get_details(url):
 
 
 fails = {}
+stats = {"rounds": 0, "new_ads": 0, "sent": 0, "no_price": 0, "rej_price": 0,
+         "rej_plz": 0, "rej_blocked": 0, "detail_fail": 0, "last_round": "-"}
+
+
+@app.route("/test")
+def test():
+    ok = send("✅ Test: der Bot lebt und Telegram funktioniert!")
+    return "gesendet!" if ok else "FEHLER: siehe Logs (TOKEN/CHAT_ID pruefen)", (200 if ok else 500)
+
+
+@app.route("/status")
+def status():
+    lines = [f"{k}: {v}" for k, v in stats.items()]
+    return "<pre>" + "\n".join(lines) + "</pre>"
 
 
 def process_city(city, url, seen, ready):
@@ -141,19 +156,34 @@ def process_city(city, url, seen, ready):
         d = get_details(link)
         if d is None:  # Fehler -> naechste Runde nochmal, nach 3 Versuchen aufgeben
             fails[ad_id] = fails.get(ad_id, 0) + 1
+            stats["detail_fail"] += 1
+            log(f"NEU {city} {ad_id}: Detailseite fehlgeschlagen (Versuch {fails[ad_id]})")
             if fails[ad_id] >= 3:
                 seen.add(ad_id)
                 save_seen(ad_id)
             continue
         seen.add(ad_id)
         save_seen(ad_id)
+        stats["new_ads"] += 1
         price, plz = d["price"], d["plz"]
-        if price is None or not (MIN_PRICE <= price <= MAX_PRICE):
+        info = f"{city} {ad_id} preis={price} plz={plz} loc='{d['loc']}' titel='{d['title'][:40]}'"
+        if price is None:
+            stats["no_price"] += 1
+            log(f"REJECT kein Preis gelesen | {info}")
+            continue
+        if not (MIN_PRICE <= price <= MAX_PRICE):
+            stats["rej_price"] += 1
+            log(f"REJECT Preis ausserhalb {MIN_PRICE}-{MAX_PRICE} | {info}")
             continue
         if plz and not plz.startswith(PLZ_PREFIXES):
+            stats["rej_plz"] += 1
+            log(f"REJECT PLZ ausserhalb | {info}")
             continue
         if BLOCKED.search(d["loc"]):
+            stats["rej_blocked"] += 1
+            log(f"REJECT gesperrte Stadt | {info}")
             continue
+        stats["sent"] += 1
         title = d["title"] or slug.replace("-", " ")
         log(f"SENT {city} {price} EUR PLZ {plz} {title[:50]}")
         send(f"🏠 Neue Wohnung - {city}!\n\n💰 {price} €\n📍 {d['loc'] or plz or '?'}\n\n{title}\n\n👉 {link}")
@@ -172,7 +202,9 @@ def check():
             except Exception as e:
                 log(f"{city} error {e}")
             time.sleep(random.randint(3, 6))
-        log(f"Runde fertig seen={len(seen)} ready={len(ready)}/{len(SEARCHES)}")
+        stats["rounds"] += 1
+        stats["last_round"] = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+        log(f"Runde fertig seen={len(seen)} ready={len(ready)}/{len(SEARCHES)} stats={stats}")
         time.sleep(INTERVAL)
 
 
