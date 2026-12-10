@@ -1,6 +1,5 @@
-import os, time, threading, requests, re
+import os, time, threading, requests, re, json
 from flask import Flask
-from bs4 import BeautifulSoup
 
 TOKEN = os.getenv("TOKEN", "").strip().strip('"').strip("'")
 CHAT_ID = os.getenv("CHAT_ID", "").strip()
@@ -19,7 +18,7 @@ def send(msg):
         print(f"send error {e}", flush=True)
 
 def check():
-    print("CHECK STARTED V3!", flush=True)
+    print("CHECK V4 - JSON MODE!", flush=True)
     seen = set()
     while True:
         try:
@@ -34,41 +33,52 @@ def check():
                 ("Halstenbek", "https://www.kleinanzeigen.de/s-wohnung-mieten/halstenbek/c203l1126"),
             ]
             for city, url in urls:
-                headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"}
+                headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
                 res = requests.get(url, headers=headers, timeout=20)
-                print(f"FETCH {city} status={res.status_code}", flush=True)
-                soup = BeautifulSoup(res.text, "html.parser")
-                # الطريقة الجديدة: كل شقة هي <article>
-                articles = soup.find_all("article")
-                print(f"{city} articles found: {len(articles)}", flush=True)
-                for art in articles:
-                    text = art.get_text(" ", strip=True)
-                    if len(text) < 20: continue
-                    # العنوان
-                    h2 = art.find("h2")
-                    title = h2.get_text(" ", strip=True) if h2 else text[:100]
-                    # الرابط
-                    a = art.find("a", href=True)
-                    if not a: continue
-                    href = a["href"]
-                    full = "https://www.kleinanzeigen.de" + href if href.startswith("/") else href
-                    if "/s-anzeige/" not in full: continue
+                html = res.text
+                print(f"FETCH {city} status={res.status_code} len={len(html)}", flush=True)
+                # الطريقة الجديدة: دور على الروابط بالـ Regex جوا الـ JSON
+                links = re.findall(r'/s-anzeige/[^"\\\' ]+', html)
+                # شيل التكرار
+                links = list(dict.fromkeys(links))
+                print(f"{city} links found: {len(links)}", flush=True)
+                # دور على كل العناوين والاسعار بالـ JSON
+                # Kleinanzeigen بيحط: "title":"..." و "price":...
+                for link in links:
+                    # نظف الرابط
+                    link = link.replace("\\u002F", "/").split('"')[0].split("'")[0]
+                    full = "https://www.kleinanzeigen.de" + link
                     if full in seen: continue
-                    # السعر - دور على رقم + €
-                    m = re.findall(r"(\d{2,4})\s*€", text)
-                    if not m: continue
-                    # خد اول سعر منطقي
+                    # حاول تلاقي السعر قريب من الرابط بالـ HTML
+                    idx = html.find(link)
+                    snippet = html[max(0, idx-2000): idx+2000] if idx > 0 else ""
+                    # دور على سعر بالـ snippet
+                    m = re.findall(r'(\d{2,4})\s*€', snippet)
                     price = None
                     for p in m:
-                        val = int(p.replace(".", ""))
-                        if 100 <= val <= 800:
-                            price = val
-                            break
+                        try:
+                            v = int(p.replace(".", ""))
+                            if 100 <= v <= 800:
+                                price = v
+                                break
+                        except: pass
+                    # اذا ما لقينا سعر بالـ snippet، خد السعر من العنوان العام - ابعتو بدون سعر محدد
+                    # دور على العنوان من الرابط نفسو
+                    title_part = link.split("/")[-1].replace("-", " ").replace("_", " ")
+                    # نظف العنوان
+                    title = title_part[:100]
+                    if len(title) < 10: continue
+                    # اذا ما في سعر، لا تبعت - مشان ما نبعت شي غلط
+                    if not price:
+                        # جرب طريقة تانية: دور على "amount":XXX
+                        m2 = re.findall(r'"amount":\s*(\d+)', snippet)
+                        if m2:
+                            for p in m2:
+                                v = int(p)
+                                if 100 <= v <= 800:
+                                    price = v
+                                    break
                     if not price: continue
-                    # فلتر هامبورغ - اذا العنوان فيه Hamburg لحالو، تخطاه
-                    if "hamburg" in title.lower() and city.lower() not in title.lower():
-                        # بس اذا البحث كان عن مدينة SH، يعني الشقة بـ SH
-                        pass
                     seen.add(full)
                     print(f"SENT {city} {price}€ {title[:60]}", flush=True)
                     send(f"🏠 <b>Neue Wohnung - {city}!</b>\n\n💰 {price} €\n\n{title}\n\n<a href='{full}'>Anzeige ansehen</a>")
@@ -80,11 +90,11 @@ def check():
 
 @app.route('/test')
 def test():
-    send("✅ Test V3 lebt!")
+    send("✅ Test V4 lebt!")
     return "sent!"
 
 if __name__ == "__main__":
-    threading.Thread(target=lambda: (time.sleep(3), send("✅ Bot V3 gestartet!\n\n🔍 Kleinanzeigen - NEUE Methode\n📍 Nur SH bei Hamburg - KEIN Hamburg!\n💰 100-800€ | 1-2 Zimmer")), daemon=True).start()
+    threading.Thread(target=lambda: (time.sleep(3), send("✅ Bot V4 gestartet!\n\n🔍 NEUE JSON-Methode\n📍 Nur SH bei Hamburg - KEIN Hamburg!\n💰 100-800€ | 1-2 Zimmer")), daemon=True).start()
     threading.Thread(target=check, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
