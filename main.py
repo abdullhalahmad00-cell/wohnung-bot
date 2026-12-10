@@ -1,99 +1,185 @@
-import os, time, threading, requests, re, random
+import os, re, time, random, threading
+import requests
 from flask import Flask
 from bs4 import BeautifulSoup
 
-TOKEN = os.getenv("TOKEN", "").strip().strip('"').strip("'")
+TOKEN = os.getenv("TOKEN", "").strip().strip("\"'")
 CHAT_ID = os.getenv("CHAT_ID", "").strip()
-app = Flask(__name__)
+INTERVAL = int(os.getenv("INTERVAL", "300"))  # Sekunden zwischen den Runden
+MIN_PRICE, MAX_PRICE = 100, 800
+PLZ_PREFIXES = ("22", "23", "24", "25")
+BLOCKED = re.compile(r"\b(düsseldorf|duesseldorf|köln|koeln|cologne)\b", re.I)
+BASE = "https://www.kleinanzeigen.de"
+SEEN_FILE = "seen.txt"
 
-@app.route('/')
-def home(): return "Bot FINAL is running!"
+# WICHTIG: Die URLs selbst auf kleinanzeigen.de bauen:
+# Stadt suchen -> Filter setzen -> "Neueste zuerst" -> URL aus dem Browser kopieren.
+SEARCHES = [
+    ("Norderstedt", "https://www.kleinanzeigen.de/s-wohnung-mieten/norderstedt/c203l1119"),
+    ("Pinneberg", "https://www.kleinanzeigen.de/s-wohnung-mieten/pinneberg/c203l1118"),
+    ("Henstedt-Ulzburg", "https://www.kleinanzeigen.de/s-wohnung-mieten/henstedt-ulzburg/c203l1122"),
+    ("Kaltenkirchen", "https://www.kleinanzeigen.de/s-wohnung-mieten/kaltenkirchen/c203l1123"),
+]
+
+app = Flask(__name__)
+http = requests.Session()
+http.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept-Language": "de-DE,de;q=0.9,en;q=0.5",
+})
+AD_RE = re.compile(r"/s-anzeige/([^/]+)/(\d+)")
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+@app.route("/")
+def home():
+    return "Bot is running!"
+
 
 def send(msg):
+    if not TOKEN or not CHAT_ID:
+        log("TOKEN oder CHAT_ID fehlt")
+        return False
     try:
-        requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", json={"chat_id": CHAT_ID, "text": msg, "disable_web_page_preview": False}, timeout=15)
-        print("send ok", flush=True)
-    except Exception as e: print(f"send error {e}", flush=True)
+        r = requests.post(
+            f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+            json={"chat_id": CHAT_ID, "text": msg},
+            timeout=15,
+        )
+        if r.ok:
+            log("send ok")
+            return True
+        log(f"send failed {r.status_code} {r.text[:200]}")
+    except requests.RequestException as e:
+        log(f"send error {e}")
+    return False
 
-SEEN_FILE = "seen.txt"
+
 def load_seen():
     try:
-        with open(SEEN_FILE) as f: return set(f.read().splitlines())
-    except: return set()
-def save_seen(l):
-    try:
-        with open(SEEN_FILE, "a") as f: f.write(l+"\n")
-    except: pass
+        with open(SEEN_FILE) as f:
+            return set(f.read().split())
+    except FileNotFoundError:
+        return set()
 
-def get_details(full):
+
+def save_seen(ad_id):
     try:
-        r = requests.get(full, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-        html = r.text
-        price = None
-        for p in re.findall(r'"price"\s*:\s*"?(\d{2,4})', html.lower()):
-            v = int(p)
-            if 100 <= v <= 800: price = v; break
-        plz = None
-        m = re.findall(r'\b(228\d\d|229\d\d|254\d\d|245\d\d|253\d\d|255\d\d|238\d\d)\b', html)
-        if m: plz = m[0]
-        return price, plz
-    except: return None, None
+        with open(SEEN_FILE, "a") as f:
+            f.write(ad_id + "\n")
+    except OSError as e:
+        log(f"save_seen error {e}")
+
+
+def fetch(url):
+    try:
+        r = http.get(url, timeout=20)
+    except requests.RequestException as e:
+        log(f"fetch error {url[:70]} {e}")
+        return None
+    if r.status_code != 200:
+        log(f"HTTP {r.status_code} fuer {url[:80]}")
+        return None
+    return r.text
+
+
+def list_ads(html):
+    cut = html.lower().find("ähnliche anzeigen")
+    if cut > 0:
+        html = html[:cut]
+    soup = BeautifulSoup(html, "html.parser")
+    ads = {}
+    for a in soup.find_all("a", href=True):
+        m = AD_RE.search(a["href"])
+        if not m:
+            continue
+        href = a["href"].split("?")[0]
+        link = href if href.startswith("http") else BASE + href
+        ads.setdefault(m.group(2), (m.group(1), link))
+    return ads
+
+
+def get_details(url):
+    html = fetch(url)
+    if html is None:
+        return None
+    soup = BeautifulSoup(html, "html.parser")
+
+    def text(sel):
+        el = soup.select_one(sel)
+        return el.get_text(" ", strip=True) if el else ""
+
+    price_txt, loc = text("#viewad-price"), text("#viewad-locality")
+    m = re.search(r"\d[\d.]*", price_txt)
+    price = int(m.group().replace(".", "").strip()) if m else None
+    m = re.search(r"\b\d{5}\b", loc)
+    return {"title": text("#viewad-title"), "price": price,
+            "plz": m.group() if m else None, "loc": loc}
+
+
+fails = {}
+
+
+def process_city(city, url, seen, ready):
+    html = fetch(url)
+    if html is None:
+        return
+    ads = list_ads(html)
+    log(f"{city} ads={len(ads)}")
+    first = city not in ready
+    for ad_id, (slug, link) in ads.items():
+        if ad_id in seen:
+            continue
+        if first or BLOCKED.search(slug.replace("-", " ")):
+            seen.add(ad_id)
+            save_seen(ad_id)
+            continue
+        d = get_details(link)
+        if d is None:  # Fehler -> naechste Runde nochmal, nach 3 Versuchen aufgeben
+            fails[ad_id] = fails.get(ad_id, 0) + 1
+            if fails[ad_id] >= 3:
+                seen.add(ad_id)
+                save_seen(ad_id)
+            continue
+        seen.add(ad_id)
+        save_seen(ad_id)
+        price, plz = d["price"], d["plz"]
+        if price is None or not (MIN_PRICE <= price <= MAX_PRICE):
+            continue
+        if plz and not plz.startswith(PLZ_PREFIXES):
+            continue
+        if BLOCKED.search(d["loc"]):
+            continue
+        title = d["title"] or slug.replace("-", " ")
+        log(f"SENT {city} {price} EUR PLZ {plz} {title[:50]}")
+        send(f"🏠 Neue Wohnung - {city}!\n\n💰 {price} €\n📍 {d['loc'] or plz or '?'}\n\n{title}\n\n👉 {link}")
+        time.sleep(2)
+    if ads:
+        ready.add(city)
+
 
 def check():
-    print("CHECK FINAL!", flush=True)
-    seen = load_seen()
-    first_run = True
+    log("CHECK gestartet")
+    seen, ready = load_seen(), set()
     while True:
-        try:
-            urls = [
-                ("Norderstedt", "https://www.kleinanzeigen.de/s-wohnung-mieten/norderstedt/c203l1119"),
-                ("Pinneberg", "https://www.kleinanzeigen.de/s-wohnung-mieten/pinneberg/c203l1118"),
-                ("Quickborn", "https://www.kleinanzeigen.de/s-wohnung-mieten/quickborn/c203l1121"),
-                ("Henstedt-Ulzburg", "https://www.kleinanzeigen.de/s-wohnung-mieten/henstedt-ulzburg/c203l1122"),
-                ("Kaltenkirchen", "https://www.kleinanzeigen.de/s-wohnung-mieten/kaltenkirchen/c203l1123"),
-                ("Elmshorn", "https://www.kleinanzeigen.de/s-wohnung-mieten/elmshorn/c203l1124"),
-                ("Wedel", "https://www.kleinanzeigen.de/s-wohnung-mieten/wedel/c203l1125"),
-                ("Halstenbek", "https://www.kleinanzeigen.de/s-wohnung-mieten/halstenbek/c203l1126"),
-            ]
-            for city, url in urls:
-                res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-                html_text = res.text
-                cut = html_text.lower().find("ähnliche anzeigen")
-                if cut > 0: html_text = html_text[:cut]
-                soup = BeautifulSoup(html_text, "html.parser")
-                links = list(dict.fromkeys([a["href"] for a in soup.find_all("a", href=True) if "s-anzeige" in a["href"]]))
-                print(f"{city} links={len(links)}", flush=True)
-                for raw in links:
-                    full = raw if raw.startswith("http") else "https://www.kleinanzeigen.de" + raw
-                    full = full.split('"')[0].split("'")[0].split(" ")[0]
-                    if full in seen: continue
-                    m = re.search(r'/s-anzeige/([a-z0-9\-\_]+)/', full)
-                    if not m: continue
-                    title = m.group(1).replace("-", " ").replace("_", " ").strip()
-                    if len(title) < 10 or title.replace(" ", "").isdigit(): continue
-                    if re.search(r'\b(düsseldorf|duesseldorf|köln|cologne)\b', title.lower()):
-                        seen.add(full); save_seen(full); continue
-                    if first_run:
-                        seen.add(full); save_seen(full); continue
-                    price, plz = get_details(full)
-                    seen.add(full); save_seen(full)
-                    if not price or not (100 <= price <= 800): continue
-                    if plz and not (plz.startswith("22") or plz.startswith("23") or plz.startswith("24") or plz.startswith("25")): continue
-                    print(f"SENT {city} {price}€ PLZ {plz} {title[:50]}", flush=True)
-                    send(f"🏠 Neue Wohnung - {city}!\n\n💰 {price} €\n📍 PLZ {plz}\n\n{title}\n\n👉 {full}")
-                    time.sleep(2)
-                time.sleep(random.randint(2, 4))
-            print(f"check done seen={len(seen)} first={first_run}", flush=True)
-            first_run = False
-        except Exception as e: print(f"check error {e}", flush=True)
-        time.sleep(120)
+        for city, url in SEARCHES:
+            try:
+                process_city(city, url, seen, ready)
+            except Exception as e:
+                log(f"{city} error {e}")
+            time.sleep(random.randint(3, 6))
+        log(f"Runde fertig seen={len(seen)} ready={len(ready)}/{len(SEARCHES)}")
+        time.sleep(INTERVAL)
 
-@app.route('/test')
-def test():
-    send("✅ Test FINAL lebt!")
-    return "sent!"
 
 if __name__ == "__main__":
-    threading.Thread(target=lambda: (time.sleep(3), send("✅ Bot FINAL gestartet!\n\n✅ Nur SH 22xxx-25xxx\n🚫 Kein Düsseldorf\n💰 100-800€ | Nur NEUE")), daemon=True).start()
+    threading.Thread(
+        target=lambda: (time.sleep(3), send("✅ Bot gestartet\n📍 PLZ 22-25\n🚫 Kein Düsseldorf/Köln\n💰 100-800 € | nur NEUE")),
+        daemon=True,
+    ).start()
     threading.Thread(target=check, daemon=True).start()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
