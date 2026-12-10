@@ -7,22 +7,13 @@ CHAT_ID = os.getenv("CHAT_ID", "").strip()
 app = Flask(__name__)
 
 @app.route('/')
-def home():
-    return "Bot is running!"
+def home(): return "Bot FINAL is running!"
 
 def send(msg):
     try:
-        url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-        requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "disable_web_page_preview": False}, timeout=15)
+        requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", json={"chat_id": CHAT_ID, "text": msg, "disable_web_page_preview": False}, timeout=15)
         print("send ok", flush=True)
-    except Exception as e:
-        print(f"send error {e}", flush=True)
-
-# بس هاد الـ PLZ مسموح! كلها SH قريب من هامبورغ!
-ALLOWED_PLZ = ["228", "229", "254", "245", "253", "2284", "2285", "2542", "2545", "2455", "2456", "2533", "2288", "2546", "2547", "2549", "255", "238", "239"]
-# مدن ممنوعة نهائيا - حتى لو اجت بالغلط
-BLOCKED = ["düsseldorf", "duesseldorf", "köln", "cologne", "essen", "duisburg", "dortmund", "bochum", "wuppertal", "mönchengladbach", "krefeld", "oberhausen", "hagen", "berlin", "münchen", "munich", "frankfurt", "stuttgart", "hannover", "bremen", "leipzig", "dresden", "nürnberg"]
-ALLOWED_CITIES = ["norderstedt", "pinneberg", "quickborn", "henstedt", "kaltenkirchen", "elmshorn", "wedel", "halstenbek", "rellingen", "schenefeld", "barmstedt", "ellerau", "ahrensburg", "bargteheide", "bad segeberg", "tornesch", "uetersen", "glinde"]
+    except Exception as e: print(f"send error {e}", flush=True)
 
 SEEN_FILE = "seen.txt"
 def load_seen():
@@ -34,46 +25,22 @@ def save_seen(l):
         with open(SEEN_FILE, "a") as f: f.write(l+"\n")
     except: pass
 
-def check_ad_page(full):
-    """افتح صفحة الشقة وجيب السعر والمدينة والـ PLZ الحقيقية"""
+def get_details(full):
     try:
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-        r = requests.get(full, headers=headers, timeout=15)
-        html = r.text.lower()
-        # 1. اذا فيها مدينة ممنوعة، ارفض فورا
-        for b in BLOCKED:
-            if b in html[:5000] or b in full.lower():
-                return None, None, f"BLOCKED CITY {b}"
-        # 2. السعر
+        r = requests.get(full, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        html = r.text
         price = None
-        m = re.findall(r'"price"\s*:\s*"?(\d{2,4})', html)
-        for p in m:
+        for p in re.findall(r'"price"\s*:\s*"?(\d{2,4})', html.lower()):
             v = int(p)
-            if 100 <= v <= 1200:
-                price = v
-                break
-        if not price:
-            m2 = re.findall(r'(\d{2,4})\s*€', html)
-            for p in m2:
-                v = int(p.replace(".", ""))
-                if 100 <= v <= 800:
-                    price = v
-                    break
-        # 3. الـ PLZ - دور على 5 ارقام
-        plz_list = re.findall(r'\b(22\d{3}|23\d{3}|24\d{3}|25\d{3})\b', html)
-        plz = plz_list[0] if plz_list else None
-        # 4. المدينة من الصفحة
-        city_found = None
-        for c in ALLOWED_CITIES:
-            if c in html[:8000]:
-                city_found = c
-                break
-        return price, (plz, city_found), None
-    except Exception as e:
-        return None, None, str(e)
+            if 100 <= v <= 800: price = v; break
+        plz = None
+        m = re.findall(r'\b(228\d\d|229\d\d|254\d\d|245\d\d|253\d\d|255\d\d|238\d\d)\b', html)
+        if m: plz = m[0]
+        return price, plz
+    except: return None, None
 
 def check():
-    print("CHECK V11 - NUR SH! KEIN DÜSSELDORF!", flush=True)
+    print("CHECK FINAL!", flush=True)
     seen = load_seen()
     first_run = True
     while True:
@@ -89,24 +56,12 @@ def check():
                 ("Halstenbek", "https://www.kleinanzeigen.de/s-wohnung-mieten/halstenbek/c203l1126"),
             ]
             for city, url in urls:
-                headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-                res = requests.get(url, headers=headers, timeout=20)
+                res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
                 html_text = res.text
+                cut = html_text.lower().find("ähnliche anzeigen")
+                if cut > 0: html_text = html_text[:cut]
                 soup = BeautifulSoup(html_text, "html.parser")
-                # بس الروابط يلي بالنتائج الرئيسية - قبل قسم "Ähnliche Anzeigen"
-                # اقطع الصفحة عند "Ähnliche" مشان ما ناخد دوسلدورف
-                cut_idx = html_text.lower().find("ähnliche anzeigen")
-                if cut_idx > 0:
-                    html_text = html_text[:cut_idx]
-                    soup = BeautifulSoup(html_text, "html.parser")
-                links = []
-                for a in soup.find_all("a", href=True):
-                    h = a["href"]
-                    if "s-anzeige" in h:
-                        links.append(h)
-                if not links:
-                    links = re.findall(r'(?:https://www\.kleinanzeigen\.de)?/s-anzeige/[^"\s\\\'<>]+', html_text)
-                links = list(dict.fromkeys(links))
+                links = list(dict.fromkeys([a["href"] for a in soup.find_all("a", href=True) if "s-anzeige" in a["href"]]))
                 print(f"{city} links={len(links)}", flush=True)
                 for raw in links:
                     full = raw if raw.startswith("http") else "https://www.kleinanzeigen.de" + raw
@@ -116,61 +71,29 @@ def check():
                     if not m: continue
                     title = m.group(1).replace("-", " ").replace("_", " ").strip()
                     if len(title) < 10 or title.replace(" ", "").isdigit(): continue
-                    # فلتر سريع بالعنوان - اذا فيه دوسلدورف، تخطاه فورا
-                    low = title.lower()
-                    if any(b in low for b in BLOCKED):
-                        print(f"SKIP BLOCKED TITLE {title[:50]}", flush=True)
-                        seen.add(full); save_seen(full)
-                        continue
+                    if re.search(r'\b(düsseldorf|duesseldorf|köln|cologne)\b', title.lower()):
+                        seen.add(full); save_seen(full); continue
                     if first_run:
-                        seen.add(full); save_seen(full)
-                        continue
-                    print(f"NEW CHECK {city} {title[:50]}", flush=True)
-                    price, loc, err = check_ad_page(full)
-                    if err:
-                        print(f"SKIP {err} {title[:40]}", flush=True)
-                        seen.add(full); save_seen(full)
-                        continue
-                    plz, city_found = loc if loc else (None, None)
-                    # لازم الـ PLZ يكون بـ SH قريب من هامبورغ (22xxx - 25xxx) ومو 40xxx تبع دوسلدورف
-                    if plz:
-                        if not (plz.startswith("22") or plz.startswith("23") or plz.startswith("24") or plz.startswith("25")):
-                            print(f"SKIP WRONG PLZ {plz} {title[:50]}", flush=True)
-                            seen.add(full); save_seen(full)
-                            continue
-                    else:
-                        # اذا ما لقينا PLZ، لازم المدينة تكون مسموحة
-                        if city_found is None:
-                            print(f"SKIP NO CITY {title[:50]}", flush=True)
-                            seen.add(full); save_seen(full)
-                            continue
-                    if not price:
-                        print(f"SKIP NO PRICE {title[:50]}", flush=True)
-                        seen.add(full); save_seen(full)
-                        continue
-                    if price < 100 or price > 800:
-                        print(f"SKIP PRICE {price}€ {title[:50]}", flush=True)
-                        seen.add(full); save_seen(full)
-                        continue
+                        seen.add(full); save_seen(full); continue
+                    price, plz = get_details(full)
                     seen.add(full); save_seen(full)
-                    real_city = city_found.capitalize() if city_found else city
-                    print(f"SENT {real_city} {price}€ PLZ {plz} {title[:60]}", flush=True)
-                    send(f"🏠 Neue Wohnung - {real_city}!\n\n💰 {price} €\n📍 PLZ {plz}\n\n{title}\n\n👉 {full}")
+                    if not price or not (100 <= price <= 800): continue
+                    if plz and not (plz.startswith("22") or plz.startswith("23") or plz.startswith("24") or plz.startswith("25")): continue
+                    print(f"SENT {city} {price}€ PLZ {plz} {title[:50]}", flush=True)
+                    send(f"🏠 Neue Wohnung - {city}!\n\n💰 {price} €\n📍 PLZ {plz}\n\n{title}\n\n👉 {full}")
                     time.sleep(2)
                 time.sleep(random.randint(2, 4))
             print(f"check done seen={len(seen)} first={first_run}", flush=True)
             first_run = False
-        except Exception as e:
-            print(f"check error {e}", flush=True)
+        except Exception as e: print(f"check error {e}", flush=True)
         time.sleep(120)
 
 @app.route('/test')
 def test():
-    send("✅ Test V11 lebt!\n\n👉 https://www.kleinanzeigen.de/")
+    send("✅ Test FINAL lebt!")
     return "sent!"
 
 if __name__ == "__main__":
-    threading.Thread(target=lambda: (time.sleep(3), send("✅ Bot V11 gestartet!\n\n🚫 KEIN Düsseldorf mehr!\n✅ Nur SH - PLZ 22xxx-25xxx bei Hamburg!\n💰 100-800€")), daemon=True).start()
+    threading.Thread(target=lambda: (time.sleep(3), send("✅ Bot FINAL gestartet!\n\n✅ Nur SH 22xxx-25xxx\n🚫 Kein Düsseldorf\n💰 100-800€ | Nur NEUE")), daemon=True).start()
     threading.Thread(target=check, daemon=True).start()
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
