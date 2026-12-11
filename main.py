@@ -32,6 +32,12 @@ KA_SEARCHES = [
     ("Henstedt-Ulzburg", "https://www.kleinanzeigen.de/s-wohnung-mieten/henstedt-ulzburg/c203l1122"),
     ("Kaltenkirchen", "https://www.kleinanzeigen.de/s-wohnung-mieten/kaltenkirchen/c203l1123"),
 ]
+# Richtige URLs ohne Code-Aenderung setzen: Render -> Environment -> KA_URLS
+# Format: Norderstedt|https://...;Pinneberg|https://...;Quickborn|https://...
+_env = os.getenv("KA_URLS", "").strip()
+if _env:
+    KA_SEARCHES = [tuple(p.strip() for p in item.split("|", 1))
+                   for item in _env.split(";") if "|" in item]
 # Quelle 2: Immosuchmaschine (sammelt Angebote vieler Portale, pro Landkreis)
 IM_SEARCHES = [
     ("Immosuche-Segeberg", "https://www.immosuchmaschine.de/k/segeberg/wohnung-mieten"),
@@ -51,6 +57,7 @@ IM_AD_RE = re.compile(r"/expose/(\d+)")
 stats = Counter()
 info_state = {"rounds": 0, "last_round": "-"}
 fails = {}
+warned = set()
 
 
 def log(*a):
@@ -191,6 +198,15 @@ def process_ka(city, url, seen, ready, ctx=None):
     if ctx is not None:
         ctx["summary"].setdefault(city, Counter())["gelesen"] = len(ads)
         ctx["titles"][city] = page_title[:70]
+    # Schutz: Seite muss wirklich die richtige Stadt zeigen
+    if city.lower() not in page_title.lower():
+        count(ctx, city, "falsche_stadt_uebersprungen")
+        log(f"WARNUNG {city}: Seitentitel passt nicht -> uebersprungen ('{page_title[:60]}')")
+        if ctx is None and city not in warned:
+            warned.add(city)
+            send(f"⚠️ Kleinanzeigen-URL fuer {city} zeigt die falsche Stadt:\n'{page_title[:80]}'\n"
+                 "Bitte richtige URL in Render (KA_URLS) setzen.")
+        return
     first = ctx is None and city not in ready
     checked = 0
     for ad_id, (slug, link) in ads.items():
